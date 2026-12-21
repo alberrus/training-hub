@@ -141,26 +141,45 @@ function cardio(w){
  (w.title==='Carrera'?'Ritmo · '+pace(w.durationMin,w.distanceKm)+' min/km<br>':w.title==='Natación'?'Ritmo · '+pace(w.durationMin,w.distanceKm*10)+' min/100 m<br>':w.title==='Ciclismo'?'Velocidad · '+fmt(w.durationMin>0&&w.distanceKm!=null?w.distanceKm*60/w.durationMin:null)+' km/h<br>':'')+
  'FC media / máxima · '+fmt(w.avgHr)+' / '+fmt(w.maxHr)+' ppm<br>Energía activa · '+fmt(w.activeKcal)+' kcal</p></details>';
 }
-function daily(from){
+// Keep the raw samples in backups. Only the phone contributes to steps.
+function phoneDays(from){
  const days=new Map();
  for(const m of health.metrics)for(const v of m.data){
- const d=day(v.date);if(d<from||d>today)continue;
- if(!days.has(d))days.set(d,new Map());
- const stats=days.get(d),label=({step_count:'Pasos',active_energy:'kcal activas',apple_exercise_time:'Min de ejercicio'})[m.name]+' · '+(v.source||'—');
- stats.set(label,(stats.get(label)??0)+v.qty);
+  const d=day(v.date);
+  if(d<from||d>today)continue;
+  if(!days.has(d))days.set(d,{steps:null,detail:new Map()});
+  const rec=days.get(d);
+  if(m.name==='step_count'){
+   if(/^iphone\b/i.test(String(v.source??'').trim()))rec.steps=(rec.steps??0)+v.qty;
+   continue;
+  }
+  const key=(m.name==='active_energy'?'Kcal activas':'Min de ejercicio')+' · '+(v.source||'—');
+  rec.detail.set(key,(rec.detail.get(key)??0)+v.qty);
  }
+ return days;
+}
+function daily(from){
+ const days=phoneDays(from);
  if(!days.size)return '';
- return '<h2>Actividad diaria</h2><p>Muestras por fuente, sin sumar móvil y reloj. Pueden diferir del total de Salud. Abre un día para ver el detalle.</p>'+[...days.keys()].sort().reverse().map(d=>{
- const entries=[...days.get(d)];
- return '<details><summary>'+d.split('-').reverse().join('/')+'<small>'+entries.filter(([k])=>k.startsWith('Pasos')).map(([k,v])=>esc(k)+' · '+fmt(v)).join('<br>')+'</small></summary>'+entries.filter(([k])=>!k.startsWith('Pasos')).map(([k,v])=>'<p>'+esc(k)+' · '+fmt(v)+'</p>').join('')+'</details>';
+ const dates=[...days.keys()].sort().reverse();
+ const recent=Array.from({length:7},(_,i)=>shift(today,i-6)).filter(d=>!from||d>=from);
+ const steps=d=>days.get(d)?.steps??null;
+ const max=peak(recent.map(steps));
+ const average=dates.map(steps).filter(Number.isFinite);
+ const detail=dates.map(d=>{
+  const labels=[...days.get(d).detail].map(([label,v])=>'<p>'+esc(label)+' · '+fmt(v)+'</p>').join('');
+  return '<details><summary>'+d.split('-').reverse().join('/')+' · '+fmt(steps(d))+' pasos</summary>'+(labels||'<p>Sin otras métricas.</p>')+'</details>';
  }).join('');
+ return '<article><div class="row"><h2>Pasos · iPhone</h2><small>Hoy</small></div><strong>'+fmt(steps(today))+'</strong><p>Media del periodo · '+fmt(average.length?Math.round(sum(average)/average.length):null)+' pasos por día con datos</p>'+
+ recent.map(d=>bar(d.slice(8)+'/'+d.slice(5,7),steps(d),max,'')).join('')+
+ '<small>Solo iPhone. El guion indica que faltan datos. Hoy puede estar incompleto.</small><hr><details><summary>Ver actividad diaria</summary>'+detail+'</details></article>';
 }
 function home(list,from){
  const runs=list.filter(w=>w.health&&w.title==='Carrera'),force=list.filter(w=>!w.health),pairs=runs.filter(w=>w.distanceKm>0&&w.durationMin>0);
  const total=sum(list.map(sec)),days=new Set(list.map(w=>day(w.start_time)));
  const summary='<div class="grid">'+card('Entrenamientos',list.length,'hero')+card('Días activos',days.size)+card('Tiempo',total==null?'—':Math.floor(total/3600)+' h '+Math.floor(total%3600/60)+' m')+card('Carrera',km(sum(runs.map(w=>w.distanceKm))))+'</div>';
  const running=runs.length?'<article><h2>Carrera · '+runs.length+' sesiones</h2><p>Ritmo conjunto · '+pace(sum(pairs.map(w=>w.durationMin)),sum(pairs.map(w=>w.distanceKm)))+' min/km</p>'+runs.map(w=>bar(when(w),w.distanceKm,peak(runs.map(x=>x.distanceKm)),'km')).join('')+'</article>':'';
- return (health.workouts.some(w=>match(w)&&health.links?.[w.id]!==match(w).id)?"<p>Posibles duplicados de fuerza. Revísalos en Datos.</p>":"")+summary+running+(list.length?'<h2>Últimos entrenamientos</h2>'+list.slice(0,4).map(session).join(''):'<p>Sin sesiones. Revisa el periodo o importa una copia desde Datos.</p>')+(force.length?'<h2>Fuerza · Hevy</h2>'+strength(force):'')+daily(from);
+ return (health.workouts.some(w=>match(w)&&health.links?.[w.id]!==match(w).id)?"<p>Posibles duplicados de fuerza. Revísalos en Datos.</p>":"")+summary+running+daily(from)+(list.length?'<h2>Últimos entrenamientos</h2>'+list.slice(0,4).map(session).join(''):'<p>Sin sesiones. Revisa el periodo o importa una copia desde Datos.</p>')+(force.length?'<h2>Fuerza · Hevy</h2>'+strength(force):'');
 }
 function data(){
  root.innerHTML=`<article><h2>Hevy · ${rows.length} sesiones<br>Salud · ${health.workouts.length} sesiones</h2><p>${seed.length?'Copia privada con datos incrustados. Nunca publiques este archivo.':'Datos locales de este navegador.'} Sin sincronización automática. Si borras el almacenamiento perderás los cambios. Las copias JSON contienen datos personales sin cifrar.</p>
@@ -188,7 +207,7 @@ function render(){
 }
 document.querySelectorAll('nav button').forEach((b,i)=>b.onclick=()=>{tab=i;render();scrollTo(0,0)});
 $('#theme').onclick=()=>document.body.classList.toggle('light');
-document.title='Training Hub';$('main small').textContent='TRAINING HUB  /  0.2';period.onchange=render;
+document.title='Training Hub';$('main small').textContent='TRAINING HUB  /  0.2.1';period.onchange=render;
 render();
 try{
  const req=indexedDB.open(seed.length?'training-private-v1':'training-hub-v1',1);
