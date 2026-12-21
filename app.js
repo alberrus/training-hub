@@ -3,7 +3,7 @@ const seed=[]; // empty in the public build
 const $=q=>document.querySelector(q), root=$('#screen'), period=$('#period');
 const esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const local=(t,options)=>new Date(t).toLocaleString('es-ES',{timeZone:'Europe/Madrid',...options});
-const day=t=>new Date(t).toLocaleDateString('sv-SE',{timeZone:'Europe/Madrid'});
+const calendar=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Madrid'});const day=t=>calendar.format(new Date(t));
 const shift=(d,n)=>new Date(Date.parse(d)+86400000*n).toISOString().slice(0,10);
 const today=day(Date.now()),monday=shift(today,-((new Date(today).getUTCDay()+6)%7));
 const fmt=x=>x==null?'—':x.toLocaleString('es-ES',{maximumFractionDigits:2,useGrouping:'always'});
@@ -18,35 +18,108 @@ let tab=0,rows=seed,db,notice='';
 function validate(w){
  if(!w||typeof w.id!=='string'||!w.id.trim()||typeof w.title!=='string'||!(duration(w)>=0)||!Array.isArray(w.exercises)||!w.exercises.every(e=>typeof e.title==='string'&&Array.isArray(e.sets)&&e.sets.every(s=>[s.reps,s.weight_kg,s.duration_seconds,s.distance_meters,s.rpe].every(v=>v==null||Number.isFinite(v)))))throw Error('Sesión de Hevy inválida. Revisa las fechas, los ejercicios y los valores numéricos.');
 }
-async function save(next){
- if(!db)throw Error('Almacenamiento no disponible. Abre la web en un navegador con IndexedDB.');
- await new Promise((ok,fail)=>{const tx=db.transaction('data','readwrite');tx.objectStore('data').put(next,'hevy');tx.oncomplete=ok;tx.onabort=()=>fail(Error('No se pudo guardar.'));});
- rows=next;
+const empty=()=>({schema:'open-health-export/v1',metrics:[],workouts:[]});
+let health=empty();
+const backup=()=>({schema:'hub/v2',hevy:rows,health});
+async function save(next,h=health){
+ if(!db)throw Error('Almacenamiento no disponible.');
+ await new Promise((ok,fail)=>{
+ const tx=db.transaction('data','readwrite'),st=tx.objectStore('data');
+ st.put(next,'hevy');st.put(h,'health');tx.oncomplete=ok;tx.onabort=()=>fail(Error('No se pudo guardar.'));
+ });
+ rows=next;health=h;
 }
-async function ingest(text){
- const json=JSON.parse(text),incoming=Array.isArray(json)?json:json.workouts??[json];
- if(!Array.isArray(incoming)||!incoming.length)throw Error('No hay sesiones.');
- const m=new Map(rows.map(w=>[w.id,w]));let added=0,updated=0;
- for(const w of incoming){
- validate(w);const prev=m.get(w.id);
- if(!prev)added++;else if(Date.parse(w.updated_at)>Date.parse(prev.updated_at))updated++;else continue;
- m.set(w.id,w);
+const allowed={step_count:'count',active_energy:'kcal',apple_exercise_time:'min'};
+function mergeHealth(prev,h){
+ if(h.schema!=='open-health-export/v1'||h.deleted?.length)throw Error('Formato o eliminaciones no admitidos en esta versión.');
+ const out=structuredClone(prev);
+ const valid=x=>typeof x.id==='string'&&x.id.trim();
+ const ws=new Map(out.workouts.map(w=>[w.id,w]));
+ for(const w of h.workouts??[]){
+ if(!valid(w)||typeof w.type!=='string'||!(Date.parse(w.end)>=Date.parse(w.start))||!Number.isFinite(w.durationMin)||w.durationMin<0||![w.distanceKm,w.avgHr,w.maxHr,w.activeKcal].every(x=>x==null||Number.isFinite(x)&&x>=0))throw Error('Entrenamiento de Salud inválido.');
+ const {id,start,end,type,durationMin,distanceKm=null,avgHr=null,maxHr=null,activeKcal=null,source=null}=w;
+ ws.set(id,{id,start,end,type,durationMin,distanceKm,avgHr,maxHr,activeKcal,source});
  }
- await save([...m.values()]);return added+' nuevas · '+updated+' actualizadas · '+(incoming.length-added-updated)+' omitidas';
+ out.workouts=[...ws.values()];
+ for(const m of h.metrics??[]){
+ if(!Object.hasOwn(allowed,m.name))continue;
+ if(m.units!==allowed[m.name])throw Error('Unidad de Salud inesperada.');
+ let group=out.metrics.find(x=>x.name===m.name);
+ if(!group){group={name:m.name,units:m.units,data:[]};out.metrics.push(group)}
+ const map=new Map(group.data.map(v=>[v.id,v]));
+ for(const v of m.data){
+ if(!valid(v)||!Number.isFinite(Date.parse(v.date))||!Number.isFinite(v.qty)||v.qty<0)throw Error('Muestra de Salud inválida.');
+ const {id,date,end=null,qty,source=null}=v;map.set(id,{id,date,end,qty,source});
+ }
+ group.data=[...map.values()];
+ }
+ return out;
+}
+const count=h=>h.metrics.reduce((n,m)=>n+m.data.length,0);
+async function ingest(text){
+ const j=JSON.parse(text),full=j.schema==='hub/v2',apple=j.schema===health.schema;
+ const incoming=full?j.hevy:apple?[]:Array.isArray(j)?j:j.workouts??[j];
+ if(!Array.isArray(incoming)||(!incoming.length&&!apple&&!full))throw Error('No hay sesiones.');
+ const m=new Map(rows.map(w=>[w.id,w]));
+ for(const w of incoming){
+ validate(w);if(w.health)throw Error('Formato incorrecto.');
+ const prev=m.get(w.id);if(!prev||Date.parse(w.updated_at)>Date.parse(prev.updated_at))m.set(w.id,w);
+ }
+ const next=apple||full?mergeHealth(health,full?j.health:j):health;
+ const message=(m.size-rows.length)+' nuevas de Hevy · '+(next.workouts.length-health.workouts.length)+' nuevas de Salud · '+(count(next)-count(health))+' muestras nuevas';
+ if(full&&j.health.links)next.links={...next.links,...j.health.links};await save([...m.values()],next);return message;
+}
+function kind(type){
+ if(/running/i.test(type))return 'Carrera';
+ if(/cycling/i.test(type))return 'Ciclismo';
+ if(/swimming/i.test(type))return 'Natación';
+ if(/strength/i.test(type))return 'Fuerza';
+ return type;
+}
+function match(w){
+ if(kind(w.type)!=='Fuerza')return null;
+ const candidates=rows.filter(r=>Math.abs(Date.parse(w.start)-Date.parse(r.start_time))<=180000&&Math.abs(duration(r)-w.durationMin*60)<=Math.max(120,duration(r)*0.1));
+ return candidates.length===1?candidates[0]:null;
+}
+function combined(){
+ const all=rows.map(w=>({...w}));
+ for(const w of health.workouts){
+ const hit=match(w);
+ if(hit&&health.links?.[w.id]===hit.id){
+ const target=all.find(x=>x.id===hit.id&&!x.health);
+ if(target&&!target.extra){target.extra=w;continue}
+ }
+ all.push({...w,health:true,start_time:w.start,end_time:w.end,title:kind(w.type),exercises:[]});
+ }
+ return all;
+}
+function review(){
+ const candidates=health.workouts.filter(match);
+ if(!candidates.length)return;
+ const box=document.createElement('article');
+ box.innerHTML='<h2>Posibles coincidencias</h2><p>Se cuentan por separado hasta que las unas. Se conservan las series de Hevy y la ficha de Salud.</p>';
+ for(const w of candidates){
+ const hit=match(w),joined=health.links?.[w.id]===hit.id;
+ const b=document.createElement('button');
+ b.textContent=(joined?'Separar':'Unir')+' · '+when({...w,start_time:w.start})+' ↔ '+hit.title+' · '+when(hit);
+ b.onclick=async()=>{const h=structuredClone(health);h.links??={};if(joined)delete h.links[w.id];else h.links[w.id]=hit.id;await save(rows,h);render()};
+ box.append(b);
+ }
+ root.prepend(box);
 }
 function card(label,value,cls=''){return `<article class="${cls}"><small>${label}</small><strong>${value}</strong></article>`}
-function session(w){
+function session(w){if(w.health)return cardio(w);
  const a=sets(w);
  return `<details><summary>${esc(w.title)}<small>${when(w)} · ${clock(duration(w))} · ${a.length} series</small></summary>
- <p>${fmt(sum(a.map(mass)))} kg de volumen · ${fmt(sum(a.map(s=>s.reps)))} rep.<br>${esc(w.description)}</p>${w.exercises.map(e=>`<hr><b>${esc(e.title)}</b><p>${esc(e.notes)}</p>${e.sets.map((s,i)=>`<div class="row"><small>${i+1} · ${esc(({normal:'Normal',warmup:'Calentamiento',failure:'Fallo',dropset:'Descendente'})[s.type]||s.type)}</small><span>${fmt(s.weight_kg)} kg × ${fmt(s.reps)} rep.</span></div>${s.duration_seconds!=null?clock(s.duration_seconds):''} ${s.distance_meters!=null?fmt(s.distance_meters)+' m':''} ${s.rpe!=null?'RPE '+fmt(s.rpe):''}`).join('')}`).join('')}<hr><small>Hevy · ${esc(w.id)}</small></details>`;
+ <p>${fmt(sum(a.map(mass)))} kg de volumen · ${fmt(sum(a.map(s=>s.reps)))} rep.<br>${esc(w.description)}</p>${w.exercises.map(e=>`<hr><b>${esc(e.title)}</b><p>${esc(e.notes)}</p>${e.sets.map((s,i)=>`<div class="row"><small>${i+1} · ${esc(({normal:'Normal',warmup:'Calentamiento',failure:'Fallo',dropset:'Descendente'})[s.type]||s.type)}</small><span>${fmt(s.weight_kg)} kg × ${fmt(s.reps)} rep.</span></div>${s.duration_seconds!=null?clock(s.duration_seconds):''} ${s.distance_meters!=null?fmt(s.distance_meters)+' m':''} ${s.rpe!=null?'RPE '+fmt(s.rpe):''}`).join('')}`).join('')}<hr><small>Hevy · ${esc(w.id)}</small>${w.extra?cardio({...w.extra,start_time:w.extra.start,end_time:w.extra.end,title:"Fuerza",health:true}):""}</details>`;
 }
 function bar(label,v,max,unit){return `<div class="row"><span>${esc(label)}</span><b>${fmt(v)} ${unit}</b></div><div class="bar"><div style="width:${max&&v>0?100*v/max:0}%"></div></div>`}
-function home(list){
+function strength(list){
  const days=new Set(list.map(w=>day(w.start_time))),a=list.flatMap(sets),ex=list.flatMap(w=>w.exercises);
  const names=[...new Set(ex.map(e=>e.title))],counts=names.map(n=>ex.filter(e=>e.title===n).flatMap(e=>e.sets).length);
- return `<div class="grid">${card('Sesiones',list.length,'hero')}${card('Días activos',days.size)}${card('Series',a.length)}${card('Volumen · kg',fmt(sum(a.map(mass))))}</div>
+ return `<div class="grid">${card('Fuerza',list.length,'hero')}${card('Días activos',days.size)}${card('Series',a.length)}${card('Volumen · kg',fmt(sum(a.map(mass))))}</div>
  <div class="row"><b>${clock(sum(list.map(duration)))} en total</b><span>${fmt(sum(a.map(s=>s.reps)))} repeticiones</span></div>
- <div class="cols"><div><article><h2>Esta semana</h2><div class="days">${[...'LMXJVSD'].map((c,i)=>`<span class="${days.has(shift(monday,i))?'on':''}">${c}</span>`).join('')}</div><p>${list.filter(w=>day(w.start_time)>=monday).length} sesiones desde el lunes</p></article><h2>Últimas sesiones</h2>${list.slice(0,3).map(session).join('')}</div>
+ <div class="cols"><div><article><h2>Esta semana · Hevy</h2><div class="days">${[...'LMXJVSD'].map((c,i)=>`<span class="${days.has(shift(monday,i))?'on':''}">${c}</span>`).join('')}</div><p>${list.filter(w=>day(w.start_time)>=monday).length} sesiones desde el lunes</p></article><h2>Últimas sesiones de fuerza</h2>${list.slice(0,3).map(session).join('')}</div>
  <article><h2>Series por ejercicio</h2>${names.map((n,i)=>[n,counts[i]]).sort((a,b)=>b[1]-a[1]).map(([n,v])=>bar(n,v,Math.max(...counts),'')).join('')}<small>Volumen = kg × repeticiones de las series con ambos datos. Incluye calentamientos. Los huecos indican datos ausentes.</small></article></div>`;
 }
 function exercises(list){
@@ -60,24 +133,53 @@ function exercises(list){
  const best=peak(g.map(x=>x.kg));
  return `<details><summary>${esc(g[0].e.title)}<small>${g.length} registros · Máximo ${fmt(best)} kg</small></summary><hr>${g.map(x=>bar(when(x.w),x.kg,best,'kg')+'<p>'+x.e.sets.map(s=>fmt(s.weight_kg)+' × '+fmt(s.reps)).join(' · ')+'</p>').join('')}</details>`}).join('');
 }
+const km=x=>x==null?'—':x.toLocaleString('es-ES',{maximumFractionDigits:3})+' km';
+const pace=(min,d)=>{if(!(d>0&&min>0))return '—';const s=Math.round(min*60/d);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};
+const sec=w=>w.health?Math.round(w.durationMin*60):duration(w);
+function cardio(w){
+ return '<details><summary>'+esc(w.title)+' · '+km(w.distanceKm)+'<small>'+when(w)+' · '+clock(sec(w))+'</small></summary><p>Salud · '+esc(w.source||'—')+'<br>Tiempo transcurrido · '+clock(duration(w))+'<br>'+
+ (w.title==='Carrera'?'Ritmo · '+pace(w.durationMin,w.distanceKm)+' min/km<br>':w.title==='Natación'?'Ritmo · '+pace(w.durationMin,w.distanceKm*10)+' min/100 m<br>':w.title==='Ciclismo'?'Velocidad · '+fmt(w.durationMin>0&&w.distanceKm!=null?w.distanceKm*60/w.durationMin:null)+' km/h<br>':'')+
+ 'FC media / máxima · '+fmt(w.avgHr)+' / '+fmt(w.maxHr)+' ppm<br>Energía activa · '+fmt(w.activeKcal)+' kcal</p></details>';
+}
+function daily(from){
+ const days=new Map();
+ for(const m of health.metrics)for(const v of m.data){
+ const d=day(v.date);if(d<from||d>today)continue;
+ if(!days.has(d))days.set(d,new Map());
+ const stats=days.get(d),label=({step_count:'Pasos',active_energy:'kcal activas',apple_exercise_time:'Min de ejercicio'})[m.name]+' · '+(v.source||'—');
+ stats.set(label,(stats.get(label)??0)+v.qty);
+ }
+ if(!days.size)return '';
+ return '<h2>Actividad diaria</h2><p>Muestras por fuente, sin sumar móvil y reloj. Pueden diferir del total de Salud. Abre un día para ver el detalle.</p>'+[...days.keys()].sort().reverse().map(d=>{
+ const entries=[...days.get(d)];
+ return '<details><summary>'+d.split('-').reverse().join('/')+'<small>'+entries.filter(([k])=>k.startsWith('Pasos')).map(([k,v])=>esc(k)+' · '+fmt(v)).join('<br>')+'</small></summary>'+entries.filter(([k])=>!k.startsWith('Pasos')).map(([k,v])=>'<p>'+esc(k)+' · '+fmt(v)+'</p>').join('')+'</details>';
+ }).join('');
+}
+function home(list,from){
+ const runs=list.filter(w=>w.health&&w.title==='Carrera'),force=list.filter(w=>!w.health),pairs=runs.filter(w=>w.distanceKm>0&&w.durationMin>0);
+ const total=sum(list.map(sec)),days=new Set(list.map(w=>day(w.start_time)));
+ const summary='<div class="grid">'+card('Entrenamientos',list.length,'hero')+card('Días activos',days.size)+card('Tiempo',total==null?'—':Math.floor(total/3600)+' h '+Math.floor(total%3600/60)+' m')+card('Carrera',km(sum(runs.map(w=>w.distanceKm))))+'</div>';
+ const running=runs.length?'<article><h2>Carrera · '+runs.length+' sesiones</h2><p>Ritmo conjunto · '+pace(sum(pairs.map(w=>w.durationMin)),sum(pairs.map(w=>w.distanceKm)))+' min/km</p>'+runs.map(w=>bar(when(w),w.distanceKm,peak(runs.map(x=>x.distanceKm)),'km')).join('')+'</article>':'';
+ return (health.workouts.some(w=>match(w)&&health.links?.[w.id]!==match(w).id)?"<p>Posibles duplicados de fuerza. Revísalos en Datos.</p>":"")+summary+running+(list.length?'<h2>Últimos entrenamientos</h2>'+list.slice(0,4).map(session).join(''):'<p>Sin sesiones. Revisa el periodo o importa una copia desde Datos.</p>')+(force.length?'<h2>Fuerza · Hevy</h2>'+strength(force):'')+daily(from);
+}
 function data(){
- root.innerHTML=`<article><h2>Hevy · ${rows.length} sesiones</h2><p>${seed.length?'Copia privada con datos incrustados. Nunca publiques este archivo.':'Datos locales de este navegador.'} Sin sincronización automática. Si borras el almacenamiento perderás los cambios. Las copias JSON contienen datos personales sin cifrar.</p>
- <label>Importar archivo JSON<input type="file" accept=".json,application/json"></label><textarea rows="4" placeholder="O pega aquí una sesión de Hevy en JSON"></textarea><button id="paste">Incorporar JSON</button><p id="msg" role="status">${esc(notice)}</p><hr><button id="backup">Guardar copia JSON</button> <button id="clear">Vaciar historial</button><p>La importación añade sesiones y solo sustituye un ID si su fecha de actualización es posterior. Para restaurar una copia exacta, vacía primero el historial. ${seed.length?'Borra también el HTML privado para eliminar su contenido original.':''}</p></article>`;
+ root.innerHTML=`<article><h2>Hevy · ${rows.length} sesiones<br>Salud · ${health.workouts.length} sesiones</h2><p>${seed.length?'Copia privada con datos incrustados. Nunca publiques este archivo.':'Datos locales de este navegador.'} Sin sincronización automática. Si borras el almacenamiento perderás los cambios. Las copias JSON contienen datos personales sin cifrar.</p>
+ <label>Importar archivo JSON<input type="file" accept=".json,application/json"></label><textarea rows="4" placeholder="O pega aquí Hevy o Salud en JSON"></textarea><button id="paste">Incorporar JSON</button><p id="msg" role="status">${esc(notice)}</p><hr><button id="backup">Guardar copia JSON</button> <button id="clear">Vaciar historial</button><p>La importación añade sesiones y solo sustituye un ID si su fecha de actualización es posterior. Para restaurar una copia exacta, vacía primero el historial. ${seed.length?'Borra también el HTML privado para eliminar su contenido original.':''}</p></article>`;
  const load=async t=>{try{notice=await ingest(await t);render()}catch(e){$('#msg').textContent=e instanceof SyntaxError?'JSON no válido':e.message}};
  $('input').onchange=e=>{if(e.target.files[0])load(e.target.files[0].text())};
  $('#paste').onclick=()=>load($('textarea').value);
- $('#backup').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(rows)],{type:'application/json'}));a.download='Hevy-privado-'+today+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)};
- $('#clear').onclick=async()=>{if(confirm('¿Eliminar las sesiones locales de este navegador?')){try{await save([]);notice='Historial local vacío.';render()}catch(e){$('#msg').textContent=e.message}}};
+ $('#backup').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(backup())],{type:'application/json'}));a.download='TrainingHub-privado-'+today+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)};
+ $('#clear').onclick=async()=>{if(confirm('¿Eliminar las sesiones locales de este navegador?')){try{await save([],empty());notice='Historial local vacío.';render()}catch(e){$('#msg').textContent=e.message}}};
 }
 function render(){
  period.hidden=tab===3;
  document.querySelectorAll('nav button').forEach((b,i)=>b.classList.toggle('active',i===tab));
  const from=period.value==='7'?monday:period.value==='30'?shift(today,-29):'';
- const list=rows.filter(w=>day(w.start_time)>=from&&day(w.start_time)<=today).sort((a,b)=>Date.parse(b.start_time)-Date.parse(a.start_time));
- if(tab===3)return data();
- if(!list.length){root.innerHTML='<article><h2>Sin sesiones en este periodo</h2><p>Elige otro periodo o importa una copia de Hevy desde Datos.</p></article>';return}
- if(tab===0)root.innerHTML=home(list);
- if(tab===1)root.innerHTML=exercises(list);
+ const list=combined().filter(w=>day(w.start_time)>=from&&day(w.start_time)<=today).sort((a,b)=>Date.parse(b.start_time)-Date.parse(a.start_time));
+ if(tab===3){data();review();return}
+ if(!list.length && tab!==0){root.innerHTML='<article><h2>Sin sesiones en este periodo</h2><p>Elige otro periodo o importa una copia de Hevy desde Datos.</p></article>';return}
+ if(tab===0)root.innerHTML=home(list,from);
+ if(tab===1)root.innerHTML=exercises(list.filter(w=>!w.health))||'<p>Sin ejercicios de Hevy.</p>';
  if(tab===2){
  root.innerHTML='<input type="search" placeholder="Buscar por sesión o ejercicio"><div id="results"></div>';
  const find=()=>{$('#results').innerHTML=list.filter(w=>[w.title,...w.exercises.map(e=>e.title)].join(' ').toLowerCase().includes($('input').value.toLowerCase())).map(session).join('')||'<p>Sin coincidencias.</p>'};
@@ -86,10 +188,10 @@ function render(){
 }
 document.querySelectorAll('nav button').forEach((b,i)=>b.onclick=()=>{tab=i;render();scrollTo(0,0)});
 $('#theme').onclick=()=>document.body.classList.toggle('light');
-period.onchange=render;
+document.title='Training Hub';$('main small').textContent='TRAINING HUB  /  0.2';period.onchange=render;
 render();
 try{
  const req=indexedDB.open(seed.length?'training-private-v1':'training-hub-v1',1);
  req.onupgradeneeded=()=>req.result.createObjectStore('data');
- req.onsuccess=()=>{db=req.result;const read=db.transaction('data').objectStore('data').get('hevy');read.onsuccess=()=>{rows=read.result??seed;render()}};
+ req.onsuccess=()=>{db=req.result;const store=db.transaction('data').objectStore('data');const read=store.get('hevy'),extra=store.get('health');extra.onsuccess=()=>{rows=read.result??seed;health=extra.result??empty();render()}};
 }catch{notice='Almacenamiento local bloqueado.'}
