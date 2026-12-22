@@ -57,6 +57,7 @@ function mergeHealth(prev,h){
 }
 const count=h=>h.metrics.reduce((n,m)=>n+m.data.length,0);
 async function ingest(text){
+ if(busy)throw Error("Espera a que termine la descarga.");
  const j=JSON.parse(text),full=j.schema==='hub/v2',apple=j.schema===health.schema;
  const incoming=full?j.hevy:apple?[]:Array.isArray(j)?j:j.workouts??[j];
  if(!Array.isArray(incoming)||(!incoming.length&&!apple&&!full))throw Error('No hay sesiones.');
@@ -181,21 +182,84 @@ function home(list,from){
  const running=runs.length?'<article><h2>Carrera · '+runs.length+' sesiones</h2><p>Ritmo conjunto · '+pace(sum(pairs.map(w=>w.durationMin)),sum(pairs.map(w=>w.distanceKm)))+' min/km</p>'+runs.map(w=>bar(when(w),w.distanceKm,peak(runs.map(x=>x.distanceKm)),'km')).join('')+'</article>':'';
  return (health.workouts.some(w=>match(w)&&health.links?.[w.id]!==match(w).id)?"<p>Posibles duplicados de fuerza. Revísalos en Datos.</p>":"")+summary+running+daily(from)+(list.length?'<h2>Últimos entrenamientos</h2>'+list.slice(0,4).map(session).join(''):'<p>Sin sesiones. Revisa el periodo o importa una copia desde Datos.</p>')+(force.length?'<h2>Fuerza · Hevy</h2>'+strength(force):'');
 }
+// Download only. The reader secret stays in memory until reload or disconnect.
+let connection=null,busy=false,statusText='Sin conectar';
+function panel(){
+ const el=document.createElement('article');
+ el.innerHTML='<h2>Sincronización de Salud</h2><p id="syncState"></p><div id="setup"><label>Dirección del Worker<input id="url" type="url" placeholder="https://nombre.cuenta.workers.dev"></label><label>Clave de lectura<input type="password" id="reader" autocomplete="off"></label></div><button id="pull">Conectar y actualizar</button> <button id="off">Desconectar</button><p>Solo descarga Salud. Al recargar se olvida la clave. Los datos locales permanecen. Si vacías el historial, la nube no se borra.</p>';
+ root.prepend(el);
+ $('#syncState').textContent=statusText;$('#setup').hidden=!!connection;
+ $('#pull').textContent=connection?'Actualizar':'Conectar y actualizar';
+ $('#off').onclick=()=>{if(!busy){connection=null;statusText='Sin conectar';render()}};
+ $('#pull').onclick=()=>{
+ if(!connection){
+ const url=$('#url').value.trim().replace(/\/$/,''),key=$('#reader').value.trim();
+ if(!/^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(url)||!/^[a-zA-Z0-9_-]{32,128}$/.test(key)){
+ $('#syncState').textContent='Revisa la URL sin /sync y la clave sin Bearer.';return}
+ connection={url,key};
+ }
+ pull();
+ };
+}
+function applyPage(h,items,url,after){
+ const delta=empty(),removed=[];
+ for(const r of items){
+ if(!Number.isSafeInteger(r.seq)||r.seq<=after||typeof r.id!=='string')throw Error();
+ after=r.seq;
+ if(r.value===null){removed.push(r);continue}
+ const x={...r.value,id:r.id};
+ if(r.k==='workouts')delta.workouts.push(x);
+ else if(Object.hasOwn(allowed,r.k)){
+ let m=delta.metrics.find(m=>m.name===r.k);
+ if(!m){m={name:r.k,units:allowed[r.k],data:[]};delta.metrics.push(m)}
+ m.data.push(x);
+ }else throw Error();
+ }
+ const out=mergeHealth(h,delta);
+ for(const r of removed){
+ if(r.k==='workouts'){out.workouts=out.workouts.filter(w=>w.id!==r.id);if(out.links)delete out.links[r.id]}
+ else for(const m of out.metrics)if(m.name===r.k)m.data=m.data.filter(x=>x.id!==r.id);
+ }
+ out.remote={url,after};return out;
+}
+async function pull(){
+ if(!connection||busy||!db)return;
+ busy=true;statusText='Actualizando…';
+ if(tab===3)$('#syncState').textContent=statusText;
+ const {url,key}=connection;
+ try{
+ let next=health;
+ for(;;){
+ const after=next.remote?.url===url?next.remote.after:0;
+ const res=await fetch(url+'/sync?after='+after,{headers:{Authorization:'Bearer '+key},redirect:'error',credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(20000)});
+ if(!res.ok)throw Error(String(res.status));
+ const {items}=await res.json();
+ if(!items.length)break;
+ next=applyPage(next,items,url,after);
+ if(items.length<500)break;
+ }
+ if(next!==health)await save(rows,next);
+ statusText='Consulta completada · '+new Date().toLocaleString('es-ES',{timeZone:'Europe/Madrid'});
+ }catch(e){statusText=e.message==='401'?'Clave de lectura incorrecta.':'No se pudo actualizar. Revisa la conexión y el Worker.';connection=null}
+ finally{busy=false;render()}
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)pull()});
+
 function data(){
- root.innerHTML=`<article><h2>Hevy · ${rows.length} sesiones<br>Salud · ${health.workouts.length} sesiones</h2><p>${seed.length?'Copia privada con datos incrustados. Nunca publiques este archivo.':'Datos locales de este navegador.'} Sin sincronización automática. Si borras el almacenamiento perderás los cambios. Las copias JSON contienen datos personales sin cifrar.</p>
+ root.innerHTML=`<article><h2>Hevy · ${rows.length} sesiones<br>Salud · ${health.workouts.length} sesiones</h2><p>${seed.length?'Copia privada con datos incrustados. Nunca publiques este archivo.':'Datos locales de este navegador.'} Hevy sigue siendo local. Si borras el almacenamiento perderás los cambios. Las copias JSON contienen datos personales sin cifrar.</p>
  <label>Importar archivo JSON<input type="file" accept=".json,application/json"></label><textarea rows="4" placeholder="O pega aquí Hevy o Salud en JSON"></textarea><button id="paste">Incorporar JSON</button><p id="msg" role="status">${esc(notice)}</p><hr><button id="backup">Guardar copia JSON</button> <button id="clear">Vaciar historial</button><p>La importación añade sesiones y solo sustituye un ID si su fecha de actualización es posterior. Para restaurar una copia exacta, vacía primero el historial. ${seed.length?'Borra también el HTML privado para eliminar su contenido original.':''}</p></article>`;
  const load=async t=>{try{notice=await ingest(await t);render()}catch(e){$('#msg').textContent=e instanceof SyntaxError?'JSON no válido':e.message}};
  $('input').onchange=e=>{if(e.target.files[0])load(e.target.files[0].text())};
  $('#paste').onclick=()=>load($('textarea').value);
  $('#backup').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(backup())],{type:'application/json'}));a.download='TrainingHub-privado-'+today+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)};
- $('#clear').onclick=async()=>{if(confirm('¿Eliminar las sesiones locales de este navegador?')){try{await save([],empty());notice='Historial local vacío.';render()}catch(e){$('#msg').textContent=e.message}}};
+ $('#clear').onclick=async()=>{if(busy)return;if(confirm('¿Eliminar las sesiones locales de este navegador?')){try{connection=null;statusText='Sin conectar';await save([],empty());notice='Historial local vacío.';render()}catch(e){$('#msg').textContent=e.message}}};
 }
 function render(){
  period.hidden=tab===3;
  document.querySelectorAll('nav button').forEach((b,i)=>b.classList.toggle('active',i===tab));
  const from=period.value==='7'?monday:period.value==='30'?shift(today,-29):'';
  const list=combined().filter(w=>day(w.start_time)>=from&&day(w.start_time)<=today).sort((a,b)=>Date.parse(b.start_time)-Date.parse(a.start_time));
- if(tab===3){data();review();return}
+ if(tab===3){data();review();panel();return}
  if(!list.length && tab!==0){root.innerHTML='<article><h2>Sin sesiones en este periodo</h2><p>Elige otro periodo o importa una copia de Hevy desde Datos.</p></article>';return}
  if(tab===0)root.innerHTML=home(list,from);
  if(tab===1)root.innerHTML=exercises(list.filter(w=>!w.health))||'<p>Sin ejercicios de Hevy.</p>';
@@ -207,7 +271,7 @@ function render(){
 }
 document.querySelectorAll('nav button').forEach((b,i)=>b.onclick=()=>{tab=i;render();scrollTo(0,0)});
 $('#theme').onclick=()=>document.body.classList.toggle('light');
-document.title='Training Hub';$('main small').textContent='TRAINING HUB  /  0.2.1';period.onchange=render;
+document.title='Training Hub';$('main small').textContent='TRAINING HUB  /  0.3';period.onchange=render;
 render();
 try{
  const req=indexedDB.open(seed.length?'training-private-v1':'training-hub-v1',1);
