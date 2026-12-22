@@ -5,7 +5,7 @@ const esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replac
 const local=(t,options)=>new Date(t).toLocaleString('es-ES',{timeZone:'Europe/Madrid',...options});
 const calendar=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Madrid'});const day=t=>calendar.format(new Date(t));
 const shift=(d,n)=>new Date(Date.parse(d)+86400000*n).toISOString().slice(0,10);
-const today=day(Date.now()),monday=shift(today,-((new Date(today).getUTCDay()+6)%7));
+let today=day(Date.now());
 const fmt=x=>x==null?'—':x.toLocaleString('es-ES',{maximumFractionDigits:2,useGrouping:'always'});
 const duration=w=>(Date.parse(w.end_time)-Date.parse(w.start_time))/1000;
 const clock=s=>Math.floor(s/60)+' min '+Math.floor(s%60)+' s';
@@ -120,7 +120,7 @@ function strength(list){
  const names=[...new Set(ex.map(e=>e.title))],counts=names.map(n=>ex.filter(e=>e.title===n).flatMap(e=>e.sets).length);
  return `<div class="grid">${card('Fuerza',list.length,'hero')}${card('Días activos',days.size)}${card('Series',a.length)}${card('Volumen · kg',fmt(sum(a.map(mass))))}</div>
  <div class="row"><b>${clock(sum(list.map(duration)))} en total</b><span>${fmt(sum(a.map(s=>s.reps)))} repeticiones</span></div>
- <div class="cols"><div><article><h2>Esta semana · Hevy</h2><div class="days">${[...'LMXJVSD'].map((c,i)=>`<span class="${days.has(shift(monday,i))?'on':''}">${c}</span>`).join('')}</div><p>${list.filter(w=>day(w.start_time)>=monday).length} sesiones desde el lunes</p></article><h2>Últimas sesiones de fuerza</h2>${list.slice(0,3).map(session).join('')}</div>
+ <div class="cols"><div><h2>Últimas sesiones de fuerza</h2>${list.slice(0,3).map(session).join('')}</div>
  <article><h2>Series por ejercicio</h2>${names.map((n,i)=>[n,counts[i]]).sort((a,b)=>b[1]-a[1]).map(([n,v])=>bar(n,v,Math.max(...counts),'')).join('')}<small>Volumen = kg × repeticiones de las series con ambos datos. Incluye calentamientos. Los huecos indican datos ausentes.</small></article></div>`;
 }
 function exercises(list){
@@ -178,7 +178,7 @@ function daily(from){
 function home(list,from){
  const runs=list.filter(w=>w.health&&w.title==='Carrera'),force=list.filter(w=>!w.health),pairs=runs.filter(w=>w.distanceKm>0&&w.durationMin>0);
  const total=sum(list.map(sec)),days=new Set(list.map(w=>day(w.start_time)));
- const summary='<div class="grid">'+card('Entrenamientos',list.length,'hero')+card('Días activos',days.size)+card('Tiempo',total==null?'—':Math.floor(total/3600)+' h '+Math.floor(total%3600/60)+' m')+card('Carrera',km(sum(runs.map(w=>w.distanceKm))))+'</div>';
+ const summary='<div class="grid">'+card('Entrenamientos',list.length,'hero')+card('Días activos',days.size)+card('Salidas de carrera',runs.length)+card('Carrera',km(sum(runs.map(w=>w.distanceKm))))+'</div>';
  const running=runs.length?'<article><h2>Carrera · '+runs.length+' sesiones</h2><p>Ritmo conjunto · '+pace(sum(pairs.map(w=>w.durationMin)),sum(pairs.map(w=>w.distanceKm)))+' min/km</p>'+runs.map(w=>bar(when(w),w.distanceKm,peak(runs.map(x=>x.distanceKm)),'km')).join('')+'</article>':'';
  return (health.workouts.some(w=>match(w)&&health.links?.[w.id]!==match(w).id)?"<p>Posibles duplicados de fuerza. Revísalos en Datos.</p>":"")+summary+running+daily(from)+(list.length?'<h2>Últimos entrenamientos</h2>'+list.slice(0,4).map(session).join(''):'<p>Sin sesiones. Revisa el periodo o importa una copia desde Datos.</p>')+(force.length?'<h2>Fuerza · Hevy</h2>'+strength(force):'');
 }
@@ -186,7 +186,7 @@ function home(list,from){
 let connection=null,busy=false,statusText='Sin conectar';
 function panel(){
  const el=document.createElement('article');
- el.innerHTML='<h2>Sincronización de Salud</h2><p id="syncState"></p><div id="setup"><label>Dirección del Worker<input id="url" type="url" placeholder="https://nombre.cuenta.workers.dev"></label><label>Clave de lectura<input type="password" id="reader" autocomplete="off"></label></div><button id="pull">Conectar y actualizar</button> <button id="off">Desconectar</button><p>Solo descarga Salud. Al recargar se olvida la clave. Los datos locales permanecen. Si vacías el historial, la nube no se borra.</p>';
+ el.innerHTML='<h2>Sincronización de Salud y Hevy</h2><p id="syncState"></p><div id="setup"><label>Dirección del Worker<input id="url" type="url" readonly value="https://training-hub-api.albmc99.workers.dev"></label><label>Clave de lectura<input type="password" id="reader" autocomplete="off"></label></div><button id="pull">Conectar y actualizar</button> <button id="off">Desconectar</button><p>Descarga Salud y Hevy. Al recargar se olvida la clave. Los datos locales permanecen. Si vacías el historial, la nube no se borra.</p>';
  root.prepend(el);
  $('#syncState').textContent=statusText;$('#setup').hidden=!!connection;
  $('#pull').textContent=connection?'Actualizar':'Conectar y actualizar';
@@ -208,6 +208,7 @@ function applyPage(h,items,url,after){
  after=r.seq;
  if(r.value===null){removed.push(r);continue}
  const x={...r.value,id:r.id};
+ if(r.k==='hevy')continue;
  if(r.k==='workouts')delta.workouts.push(x);
  else if(Object.hasOwn(allowed,r.k)){
  let m=delta.metrics.find(m=>m.name===r.k);
@@ -220,7 +221,7 @@ function applyPage(h,items,url,after){
  if(r.k==='workouts'){out.workouts=out.workouts.filter(w=>w.id!==r.id);if(out.links)delete out.links[r.id]}
  else for(const m of out.metrics)if(m.name===r.k)m.data=m.data.filter(x=>x.id!==r.id);
  }
- out.remote={url,after};return out;
+ out.remote={url,after,strength:true};return out;
 }
 async function pull(){
  if(!connection||busy||!db)return;
@@ -228,25 +229,32 @@ async function pull(){
  if(tab===3)$('#syncState').textContent=statusText;
  const {url,key}=connection;
  try{
- let next=health;
+ let next=health;const received=new Set();
+ const strength=new Map(rows.map(w=>[w.id,w]));
  for(;;){
- const after=next.remote?.url===url?next.remote.after:0;
- const res=await fetch(url+'/sync?after='+after,{headers:{Authorization:'Bearer '+key},redirect:'error',credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(20000)});
+ const after=next.remote?.url===url&&next.remote.strength===true?next.remote.after:0;
+ const res=await fetch(url+'/sync?strength=1&after='+after,{headers:{Authorization:'Bearer '+key},redirect:'error',credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(20000)});
  if(!res.ok)throw Error(String(res.status));
  const {items}=await res.json();
  if(!items.length)break;
+ for(const r of items)if(r.k==='hevy'){
+ const w=r.value;validate(w);received.add(w.id);
+ if(w.id!==r.id||!Number.isFinite(Date.parse(w.updated_at)))throw Error();
+ const prev=strength.get(w.id);
+ if(!prev||!(Date.parse(prev.updated_at)>=Date.parse(w.updated_at)))strength.set(w.id,{...prev,...w,title:prev?.title||w.title});
+ }
  next=applyPage(next,items,url,after);
  if(items.length<500)break;
  }
- if(next!==health)await save(rows,next);
- statusText='Consulta completada · '+new Date().toLocaleString('es-ES',{timeZone:'Europe/Madrid'});
+ if(next!==health)await save([...strength.values()],next);
+ statusText='Consulta completada · Hevy recibido en esta consulta: '+received.size+' · '+new Date().toLocaleString('es-ES',{timeZone:'Europe/Madrid'});
  }catch(e){statusText=e.message==='401'?'Clave de lectura incorrecta.':'No se pudo actualizar. Revisa la conexión y el Worker.';connection=null}
  finally{busy=false;render()}
 }
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)pull()});
 
 function data(){
- root.innerHTML=`<article><h2>Hevy · ${rows.length} sesiones<br>Salud · ${health.workouts.length} sesiones</h2><p>${seed.length?'Copia privada con datos incrustados. Nunca publiques este archivo.':'Datos locales de este navegador.'} Hevy sigue siendo local. Si borras el almacenamiento perderás los cambios. Las copias JSON contienen datos personales sin cifrar.</p>
+ root.innerHTML=`<article><h2>Hevy · ${rows.length} sesiones<br>Salud · ${health.workouts.length} sesiones</h2><p>${seed.length?'Copia privada con datos incrustados. Nunca publiques este archivo.':'Datos locales de este navegador.'} Las importaciones manuales permanecen en este dispositivo. Si borras el almacenamiento perderás los cambios. Las copias JSON contienen datos personales sin cifrar.</p>
  <label>Importar archivo JSON<input type="file" accept=".json,application/json"></label><textarea rows="4" placeholder="O pega aquí Hevy o Salud en JSON"></textarea><button id="paste">Incorporar JSON</button><p id="msg" role="status">${esc(notice)}</p><hr><button id="backup">Guardar copia JSON</button> <button id="clear">Vaciar historial</button><p>La importación añade sesiones y solo sustituye un ID si su fecha de actualización es posterior. Para restaurar una copia exacta, vacía primero el historial. ${seed.length?'Borra también el HTML privado para eliminar su contenido original.':''}</p></article>`;
  const load=async t=>{try{notice=await ingest(await t);render()}catch(e){$('#msg').textContent=e instanceof SyntaxError?'JSON no válido':e.message}};
  $('input').onchange=e=>{if(e.target.files[0])load(e.target.files[0].text())};
@@ -255,9 +263,10 @@ function data(){
  $('#clear').onclick=async()=>{if(busy)return;if(confirm('¿Eliminar las sesiones locales de este navegador?')){try{connection=null;statusText='Sin conectar';await save([],empty());notice='Historial local vacío.';render()}catch(e){$('#msg').textContent=e.message}}};
 }
 function render(){
+ today=day(Date.now());
  period.hidden=tab===3;
  document.querySelectorAll('nav button').forEach((b,i)=>b.classList.toggle('active',i===tab));
- const from=period.value==='7'?monday:period.value==='30'?shift(today,-29):'';
+ const from=period.value==='7'?shift(today,-6):period.value==='30'?shift(today,-29):'';
  const list=combined().filter(w=>day(w.start_time)>=from&&day(w.start_time)<=today).sort((a,b)=>Date.parse(b.start_time)-Date.parse(a.start_time));
  if(tab===3){data();review();panel();return}
  if(!list.length && tab!==0){root.innerHTML='<article><h2>Sin sesiones en este periodo</h2><p>Elige otro periodo o importa una copia de Hevy desde Datos.</p></article>';return}
@@ -271,7 +280,7 @@ function render(){
 }
 document.querySelectorAll('nav button').forEach((b,i)=>b.onclick=()=>{tab=i;render();scrollTo(0,0)});
 $('#theme').onclick=()=>document.body.classList.toggle('light');
-document.title='Training Hub';$('main small').textContent='TRAINING HUB  /  0.3';period.onchange=render;
+document.title='Training Hub';$('main small').textContent='TRAINING HUB  /  0.3.2';period.onchange=render;
 render();
 try{
  const req=indexedDB.open(seed.length?'training-private-v1':'training-hub-v1',1);
