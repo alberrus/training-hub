@@ -1,9 +1,8 @@
-<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src https://training-hub-api.albmc99.workers.dev; script-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>Training Hub · Fuerza</title>
-<link rel="stylesheet" href="style.css">
-<body><header><b><i>///</i> Training Hub</b><button id="theme" aria-label="Cambiar tema">◐</button></header>
-<main><div class="row"><div><small>TRAINING HUB · 0.3.2</small><h1>Tu actividad</h1></div><select id="period" aria-label="Periodo"><option value="7">Últimos 7 días</option><option value="30">Últimos 30 días</option><option value="0">Todo el historial</option></select></div>
-<section id="screen"></section></main>
-<nav><button>Inicio</button><button>Ejercicios</button><button>Historial</button><button>Datos</button></nav>
-<script src="app.js?v=0.3.2"></script></body></html>
+<!doctype html><html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0c0d10">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src https://training-hub-api.albmc99.workers.dev; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Training Hub</title><link rel="stylesheet" href="style.css?v=04"><link rel="manifest" href="hub.webmanifest"><link rel="apple-touch-icon" href="icon.png"><link rel="icon" href="icon.png"></head>
+<body><header><button data-a="home" class="brand"><i></i>TRAINING HUB</button><button data-a="theme" aria-label="Cambiar tema" id="theme">◐</button></header>
+<main id="screen">Cargando tus datos…</main><nav aria-label="Principal"></nav><div role="status" id="toast" hidden></div>
+<script src="datos.js?v=04"></script><script src="fuerza.js?v=04"></script><script src="app.js?v=04"></script></body></html>
